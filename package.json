@@ -12,16 +12,16 @@
   },
   "type": "module",
   "devDependencies": {
-    "@napi-rs/cli": "3.8.6",
-    "@types/node": "26.4.0",
-    "@typescript-eslint/utils": "8.68.0",
-    "@void/md": "0.10.12",
-    "eslint": "10.9.1",
-    "tsrs": "7.1.0-beta.tsrs2",
+    "@napi-rs/cli": "3.11.1",
+    "@types/node": "26.6.11",
+    "@typescript-eslint/utils": "8.74.0",
+    "@void/md": "1.12.2",
+    "eslint": "10.16.0",
+    "tsrs": "7.1.0-beta.tsrs5",
     "typescript": "7.0.2",
-    "vite": "8.2.4",
-    "vite-plus": "^0.3.0",
-    "vitest": "4.1.11"
+    "vite": "8.4.0",
+    "vite-plus": "^1.8.0",
+    "vitest": "5.1.2"
   },
   "engines": {
     "node": ">=24"
