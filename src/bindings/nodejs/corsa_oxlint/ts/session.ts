@@ -957,6 +957,25 @@ export class CorsaProjectSession {
     return this.callType("getNonNullableType", type);
   }
 
+  /**
+   * Returns the intrinsic `undefined` type of the project that owns `type`.
+   * `type` only selects the project; its own handle is not sent. Returns
+   * `undefined` when the runtime cannot answer, so callers fall back to the
+   * type they already had.
+   */
+  getUndefinedType(type: CorsaType): CorsaType | undefined {
+    try {
+      return this.rememberType(
+        this.client().callJson<CorsaType | null>("getUndefinedType", {
+          snapshot: this.#snapshot,
+          project: this.projectIdForType(type),
+        }) ?? undefined,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
   getBaseTypes(type: CorsaType): readonly CorsaType[] {
     return this.withMissingTypeHandleFallback<readonly CorsaType[]>(type, [], () => {
       if (isSyntheticTypeHandle(type.id) || isArrayOrTupleLikeType(this, type)) {

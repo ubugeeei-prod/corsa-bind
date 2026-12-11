@@ -2281,6 +2281,16 @@ describe("corsa oxlint type locations", () => {
             "probe(holder.inner?.method().marker);",
             'probe(holder.inner?.["plain"]);',
             "probe(holder.method?.());",
+            "declare const nullOnly: (() => Target) | null;",
+            "probe(nullOnly?.());",
+            "declare const anyResult: (() => any) | undefined;",
+            "probe(anyResult?.());",
+            "declare const asyncResult: (() => Promise<Target>) | undefined;",
+            "async function awaitOptional() {",
+            "  probe(await asyncResult?.());",
+            "}",
+            "declare const deep: any;",
+            "probe(deep?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]);",
           ].join("\n"),
           settings: {
             corsaOxlint: {
@@ -2313,6 +2323,17 @@ describe("corsa oxlint type locations", () => {
       // `?.` on a value that cannot be nullish adds nothing, as in the checker.
       "ChainExpression holder.method?.()": "Target",
       "CallExpression holder.method?.()": "Target",
+      // A left side that is nullable through `null` alone still short-circuits
+      // to `undefined`.
+      "ChainExpression nullOnly?.()": "Target | undefined",
+      "CallExpression nullOnly?.()": "Target | undefined",
+      // `any` absorbs the chain's `undefined`.
+      "ChainExpression anyResult?.()": "any",
+      "CallExpression anyResult?.()": "any",
+      "AwaitExpression await asyncResult?.()": "Target | undefined",
+      // Twenty computed links over `any`: each prefix resolves once per lookup.
+      [`ChainExpression deep${"?.[0]".repeat(20)}`]: "any",
+      [`MemberExpression deep${"?.[0]".repeat(20)}`]: "any",
     };
     expect(seen).toEqual(
       Object.fromEntries(
