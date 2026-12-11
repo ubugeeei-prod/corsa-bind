@@ -73,6 +73,15 @@ export function createTypeChecker(context: ContextWithParserOptions): CorsaTypeC
       if (kind === "NewExpression") {
         return typeOfNewExpression(context, node as Node, this);
       }
+      // A chain wrapper spans the whole chain, so a position query resolves its
+      // leftmost token (the chain's root object). The wrapped expression is the
+      // chain's last link and carries the chain's own type.
+      if (kind === "ChainExpression") {
+        const expression = childNode(node as Node, "expression");
+        if (expression) {
+          return this.getTypeAtLocation(expression);
+        }
+      }
       // A position query resolves the touching token, which for call-like
       // expressions is the callee leaf — never the call result. Resolve the
       // result through the callee's call signatures instead, the same way
@@ -324,6 +333,7 @@ function primeImplementedTypesCacheFromNode(
 }
 
 const typeFlags = {
+  undefined: 1 << 2,
   typeParameter: 1 << 19,
   union: 1 << 27,
   intersection: 1 << 28,
@@ -460,17 +470,24 @@ function typeOfCallExpression(
   if (!calleeType) {
     return undefined;
   }
+  // In an optional chain the callee may carry the `undefined` the chain
+  // short-circuits to (`holder.get?.()`, `holder.inner?.method()`), which hides
+  // its call signatures. Resolve the signature on the non-nullable callee and
+  // add `undefined` back to the result below.
+  const optionalChain = optionalChainUndefinedTypes(node, checker);
+  const signatureTarget =
+    optionalChain.length > 0 ? (checker.getNonNullableType(calleeType) ?? calleeType) : calleeType;
   const rawArgs = (node as unknown as { readonly arguments?: unknown }).arguments;
   const args = Array.isArray(rawArgs) ? rawArgs.filter(isNode) : [];
   const argumentTypes = args.map((arg) => typeInfoAtCallArgument(context, arg, checker));
   const signatureFacts = checker.getCallSignatureFacts(
-    calleeType,
+    signatureTarget,
     SignatureKind.Call,
     argumentTypes.map((arg) => arg.texts),
     explicitTypeArgumentTexts(context, node),
   );
   const callSignature =
-    signatureFacts.signature ?? checker.getSignaturesOfType(calleeType, SignatureKind.Call)[0];
+    signatureFacts.signature ?? checker.getSignaturesOfType(signatureTarget, SignatureKind.Call)[0];
   if (!callSignature) {
     return undefined;
   }
@@ -488,7 +505,70 @@ function typeOfCallExpression(
     ) ?? returnType;
   sessionForContext(context).session.rememberTypeLookupFromType(inferredReturnType, returnType);
   sessionForContext(context).session.rememberTypeLookupFromType(inferredReturnType, calleeType);
-  return inferredReturnType;
+  return withOptionalChainUndefined(inferredReturnType, optionalChain, checker);
+}
+
+/**
+ * Returns the `undefined` type an optional chain can short-circuit to at
+ * `node`, or an empty list when `node` is not past a `?.` link whose left side
+ * can be nullish.
+ *
+ * The handle comes from the chain itself: the left side of a `?.` link that
+ * can short-circuit carries `undefined` among its constituents (an optional
+ * property, an optional method, an `X | undefined` value), so no separate
+ * intrinsic lookup is needed. A `?.` on a non-nullable value adds nothing,
+ * which matches the checker.
+ */
+function optionalChainUndefinedTypes(
+  node: Node,
+  checker: CorsaTypeCheckerShape,
+): readonly CorsaType[] {
+  for (let current: Node | undefined = node; current;) {
+    const link = current as unknown as { readonly type?: string; readonly optional?: boolean };
+    let left: Node | undefined;
+    if (link.type === "CallExpression") {
+      left = childNode(current, "callee");
+    } else if (link.type === "MemberExpression") {
+      left = childNode(current, "object");
+    } else {
+      return [];
+    }
+    if (link.optional === true && left) {
+      const leftType = checker.getTypeAtLocation(left);
+      const undefinedTypes = leftType ? undefinedConstituents(leftType, checker) : [];
+      if (undefinedTypes.length > 0) {
+        return undefinedTypes;
+      }
+    }
+    current = left;
+  }
+  return [];
+}
+
+function undefinedConstituents(
+  type: CorsaType,
+  checker: CorsaTypeCheckerShape,
+): readonly CorsaType[] {
+  const members = (type.flags & typeFlags.union) !== 0 ? checker.getTypesOfType(type) : [type];
+  return members.filter((member) => (member.flags & typeFlags.undefined) !== 0).slice(0, 1);
+}
+
+function withOptionalChainUndefined(
+  type: CorsaType,
+  undefinedTypes: readonly CorsaType[],
+  checker: CorsaTypeCheckerShape,
+): CorsaType {
+  if (undefinedTypes.length === 0 || undefinedConstituents(type, checker).length > 0) {
+    return type;
+  }
+  const members = (type.flags & typeFlags.union) !== 0 ? checker.getTypesOfType(type) : [type];
+  return (
+    syntheticCompoundType(
+      "union",
+      [...(members.length > 0 ? members : [type]), ...undefinedTypes],
+      checker,
+    ) ?? type
+  );
 }
 
 interface CallArgumentTypeInfo {
@@ -660,10 +740,15 @@ function typeOfComputedMemberExpression(
   if (!object || !property) {
     return undefined;
   }
-  const objectType = checker.getTypeAtLocation(object);
-  if (!objectType) {
+  const chainedObjectType = checker.getTypeAtLocation(object);
+  if (!chainedObjectType) {
     return undefined;
   }
+  const optionalChain = optionalChainUndefinedTypes(node, checker);
+  const objectType =
+    optionalChain.length > 0
+      ? (checker.getNonNullableType(chainedObjectType) ?? chainedObjectType)
+      : chainedObjectType;
   const propertyName = computedPropertyName(property);
   const propertyType = propertyName
     ? typeOfNamedProperty(objectType, propertyName, checker)
@@ -675,7 +760,7 @@ function typeOfComputedMemberExpression(
   if (indexedType) {
     sessionForContext(context).session.rememberTypeLookupFromType(indexedType, objectType);
   }
-  return indexedType;
+  return indexedType ? withOptionalChainUndefined(indexedType, optionalChain, checker) : undefined;
 }
 
 function typeOfNamedProperty(
