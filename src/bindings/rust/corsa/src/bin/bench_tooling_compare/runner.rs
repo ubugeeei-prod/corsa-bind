@@ -522,15 +522,35 @@ fn is_noise_identifier(token: &str) -> bool {
     )
 }
 
+/// Resolves the `tsc` entry point an installed `typescript` package declares.
+///
+/// The path moved between releases (`bin/tsc` up to the 7.1 beta, `bin/tsc.js`
+/// on the 7.2 development builds `typescript@next` serves), so it is read from
+/// the package's `bin` field. Falls back to `bin/tsc` when the manifest cannot
+/// be read, which keeps the missing-file diagnostic pointing somewhere useful.
+fn typescript_tsc_script(package_root: &Path) -> PathBuf {
+    let declared = fs::read_to_string(package_root.join("package.json"))
+        .ok()
+        .and_then(|manifest| serde_json::from_str::<serde_json::Value>(&manifest).ok())
+        .and_then(|manifest| match manifest.get("bin")? {
+            serde_json::Value::String(path) => Some(path.clone()),
+            serde_json::Value::Object(bins) => bins.get("tsc")?.as_str().map(str::to_owned),
+            _ => None,
+        });
+    package_root.join(declared.as_deref().unwrap_or("bin/tsc"))
+}
+
 impl ToolSupport {
     fn discover(cli: &Cli) -> Result<Self> {
         let workspace_root = cli.root_dir.clone();
         let corsa_upstream_root = workspace_root.join("ref/corsa-upstream");
-        let tsc_script = corsa_upstream_root.join("node_modules/typescript/bin/tsc");
+        let tsc_script =
+            typescript_tsc_script(&corsa_upstream_root.join("node_modules/typescript"));
         if !tsc_script.exists() {
-            return Err(CorsaError::Protocol(CompactString::from(
-                "missing ref/corsa-upstream/node_modules/typescript/bin/tsc; run `vp run -w bench_tooling_setup` first",
-            )));
+            return Err(CorsaError::Protocol(CompactString::from(format!(
+                "missing {}; run `vp run -w bench_tooling_setup` first",
+                tsc_script.display()
+            ))));
         }
         let cli_compare_root = workspace_root.join("bench/cli_compare");
         let eslint_script = cli_compare_root.join("node_modules/eslint/bin/eslint.js");
