@@ -67,11 +67,20 @@ export function createProgram(
 }
 
 export function createTypeChecker(context: ContextWithParserOptions): CorsaTypeCheckerShape {
-  return {
+  const checker: CorsaTypeCheckerShape = {
     getTypeAtLocation(node) {
       const kind = (node as { readonly type?: string }).type;
       if (kind === "NewExpression") {
         return typeOfNewExpression(context, node as Node, this);
+      }
+      // A chain wrapper spans the whole chain, so a position query resolves its
+      // leftmost token (the chain's root object). The wrapped expression is the
+      // chain's last link and carries the chain's own type.
+      if (kind === "ChainExpression") {
+        const expression = childNode(node as Node, "expression");
+        if (expression) {
+          return this.getTypeAtLocation(expression);
+        }
       }
       // A position query resolves the touching token, which for call-like
       // expressions is the callee leaf — never the call result. Resolve the
@@ -301,6 +310,42 @@ export function createTypeChecker(context: ContextWithParserOptions): CorsaTypeC
       return (type.flags & typeFlags.intersection) !== 0;
     },
   };
+  memoizeNestedTypeLookups(checker);
+  return checker;
+}
+
+/**
+ * Resolves each ESTree node at most once per top-level `getTypeAtLocation`
+ * call.
+ *
+ * Resolving an expression resolves its sub-expressions, and an optional
+ * chain walk asks for the same prefixes again, so without this a chain of
+ * call or computed links would resolve its prefixes an exponential number of
+ * times. The memo lives only for one outermost lookup: nothing is cached
+ * across calls, so a rule never sees a type from an earlier snapshot.
+ */
+function memoizeNestedTypeLookups(checker: CorsaTypeCheckerShape): void {
+  const resolve = checker.getTypeAtLocation.bind(checker);
+  let memo: Map<object, CorsaType | undefined> | undefined;
+  checker.getTypeAtLocation = (node) => {
+    if ("pos" in node) {
+      return resolve(node);
+    }
+    if (memo?.has(node)) {
+      return memo.get(node);
+    }
+    const outermost = memo === undefined;
+    memo ??= new Map();
+    try {
+      const type = resolve(node);
+      memo.set(node, type);
+      return type;
+    } finally {
+      if (outermost) {
+        memo = undefined;
+      }
+    }
+  };
 }
 
 function primeImplementedTypesCacheFromNode(
@@ -324,6 +369,10 @@ function primeImplementedTypesCacheFromNode(
 }
 
 const typeFlags = {
+  any: 1 << 0,
+  unknown: 1 << 1,
+  undefined: 1 << 2,
+  null: 1 << 3,
   typeParameter: 1 << 19,
   union: 1 << 27,
   intersection: 1 << 28,
@@ -460,17 +509,25 @@ function typeOfCallExpression(
   if (!calleeType) {
     return undefined;
   }
+  // In an optional chain the callee may carry the `undefined` the chain
+  // short-circuits to (`holder.get?.()`, `holder.inner?.method()`), which hides
+  // its call signatures. Resolve the signature on the non-nullable callee and
+  // add `undefined` back to the result below.
+  const optionalChainUndefined = optionalChainUndefinedType(context, node, checker);
+  const signatureTarget = optionalChainUndefined
+    ? (checker.getNonNullableType(calleeType) ?? calleeType)
+    : calleeType;
   const rawArgs = (node as unknown as { readonly arguments?: unknown }).arguments;
   const args = Array.isArray(rawArgs) ? rawArgs.filter(isNode) : [];
   const argumentTypes = args.map((arg) => typeInfoAtCallArgument(context, arg, checker));
   const signatureFacts = checker.getCallSignatureFacts(
-    calleeType,
+    signatureTarget,
     SignatureKind.Call,
     argumentTypes.map((arg) => arg.texts),
     explicitTypeArgumentTexts(context, node),
   );
   const callSignature =
-    signatureFacts.signature ?? checker.getSignaturesOfType(calleeType, SignatureKind.Call)[0];
+    signatureFacts.signature ?? checker.getSignaturesOfType(signatureTarget, SignatureKind.Call)[0];
   if (!callSignature) {
     return undefined;
   }
@@ -488,7 +545,82 @@ function typeOfCallExpression(
     ) ?? returnType;
   sessionForContext(context).session.rememberTypeLookupFromType(inferredReturnType, returnType);
   sessionForContext(context).session.rememberTypeLookupFromType(inferredReturnType, calleeType);
-  return inferredReturnType;
+  return withOptionalChainUndefined(inferredReturnType, optionalChainUndefined, checker);
+}
+
+/**
+ * Returns the `undefined` type an optional chain can short-circuit to at
+ * `node`, or `undefined` when `node` is not past a `?.` link whose left side
+ * can be nullish.
+ *
+ * A `?.` on a value that cannot be `null` or `undefined` adds nothing, which
+ * matches the checker. The handle usually comes from the chain itself: the
+ * left side of the link carries `undefined` among its constituents (an
+ * optional property or method, an `X | undefined` value). Only a left side
+ * that is nullable through `null` alone needs the intrinsic `undefined` type.
+ */
+function optionalChainUndefinedType(
+  context: ContextWithParserOptions,
+  node: Node,
+  checker: CorsaTypeCheckerShape,
+): CorsaType | undefined {
+  for (let current: Node | undefined = node; current;) {
+    const link = current as unknown as { readonly type?: string; readonly optional?: boolean };
+    let left: Node | undefined;
+    if (link.type === "CallExpression") {
+      left = childNode(current, "callee");
+    } else if (link.type === "MemberExpression") {
+      left = childNode(current, "object");
+    } else {
+      return undefined;
+    }
+    const leftType = link.optional === true && left ? checker.getTypeAtLocation(left) : undefined;
+    if (leftType) {
+      const members = typeConstituents(leftType, checker);
+      const undefinedMember = members.find((member) => hasTypeFlag(member, typeFlags.undefined));
+      if (undefinedMember) {
+        return undefinedMember;
+      }
+      if (members.some((member) => hasTypeFlag(member, typeFlags.null))) {
+        return sessionForContext(context).session.getUndefinedType(leftType);
+      }
+    }
+    current = left;
+  }
+  return undefined;
+}
+
+/**
+ * Adds an optional chain's `undefined` to `type`, the way the checker types
+ * the result of a chain that can short-circuit. `any` and `unknown` absorb it,
+ * and a type that already admits `undefined` stays as it is.
+ */
+function withOptionalChainUndefined(
+  type: CorsaType,
+  undefinedType: CorsaType | undefined,
+  checker: CorsaTypeCheckerShape,
+): CorsaType {
+  if (!undefinedType || hasTypeFlag(type, typeFlags.any | typeFlags.unknown)) {
+    return type;
+  }
+  const members = typeConstituents(type, checker);
+  if (members.some((member) => hasTypeFlag(member, typeFlags.undefined))) {
+    return type;
+  }
+  return syntheticCompoundType("union", [...members, undefinedType], checker) ?? type;
+}
+
+/** The members of a union, or the type itself for anything else. */
+function typeConstituents(type: CorsaType, checker: CorsaTypeCheckerShape): readonly CorsaType[] {
+  if (!checker.isUnionType(type)) {
+    return [type];
+  }
+  const members = checker.getTypesOfType(type);
+  return members.length > 0 ? members : [type];
+}
+
+function hasTypeFlag(type: CorsaType, flags: number): boolean {
+  return (type.flags & flags) !== 0;
 }
 
 interface CallArgumentTypeInfo {
@@ -615,6 +747,25 @@ function typeOfAwaitExpression(
   if (!argumentType) {
     return undefined;
   }
+  // `await f?.()` awaits `Promise<T> | undefined`: unwrap each member so the
+  // result is `T | undefined` rather than the union left as it was.
+  if (checker.isUnionType(argumentType)) {
+    const members = typeConstituents(argumentType, checker);
+    const awaitedMembers = members.map((member) => awaitedType(context, member, checker));
+    if (awaitedMembers.every((member, index) => member === members[index])) {
+      return argumentType;
+    }
+    return syntheticCompoundType("union", awaitedMembers, checker) ?? argumentType;
+  }
+  return awaitedType(context, argumentType, checker);
+}
+
+/** Unwraps a promise-like reference type to its first type argument. */
+function awaitedType(
+  context: ContextWithParserOptions,
+  argumentType: CorsaType,
+  checker: CorsaTypeCheckerShape,
+): CorsaType {
   const rendered = argumentType.texts?.length
     ? argumentType.texts
     : [safeTypeToString(checker, argumentType) ?? ""];
@@ -660,10 +811,14 @@ function typeOfComputedMemberExpression(
   if (!object || !property) {
     return undefined;
   }
-  const objectType = checker.getTypeAtLocation(object);
-  if (!objectType) {
+  const chainedObjectType = checker.getTypeAtLocation(object);
+  if (!chainedObjectType) {
     return undefined;
   }
+  const optionalChainUndefined = optionalChainUndefinedType(context, node, checker);
+  const objectType = optionalChainUndefined
+    ? (checker.getNonNullableType(chainedObjectType) ?? chainedObjectType)
+    : chainedObjectType;
   const propertyName = computedPropertyName(property);
   const propertyType = propertyName
     ? typeOfNamedProperty(objectType, propertyName, checker)
@@ -675,7 +830,9 @@ function typeOfComputedMemberExpression(
   if (indexedType) {
     sessionForContext(context).session.rememberTypeLookupFromType(indexedType, objectType);
   }
-  return indexedType;
+  return indexedType
+    ? withOptionalChainUndefined(indexedType, optionalChainUndefined, checker)
+    : undefined;
 }
 
 function typeOfNamedProperty(

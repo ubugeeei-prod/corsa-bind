@@ -2205,6 +2205,144 @@ describe("corsa oxlint type locations", () => {
   });
 
   /**
+   * Issue #560: a position query for an optional chain resolves the chain's
+   * leftmost token, so `ChainExpression` nodes and optional calls came back as
+   * the type of the chain's root object instead of the expression's own type.
+   */
+  integrationCase("resolves optional chain expressions to their own type", () => {
+    const seen: Record<string, { readonly type: string; readonly services: string }> = {};
+    const createRule = OxlintUtils.RuleCreator((name) => `https://example.com/rules/${name}`);
+    const rule = createRule({
+      name: "optional-chain-types",
+      meta: {
+        type: "problem",
+        docs: {
+          description: "exercise optional chain type lookup",
+          requiresTypeChecking: true,
+        },
+        messages: { unexpected: "unexpected" },
+        schema: [],
+      },
+      defaultOptions: [],
+      create(context: any) {
+        const services = OxlintUtils.getParserServices(context);
+        const checker = services.program.getTypeChecker();
+        const text = (type: any): string => (type ? checker.typeToString(type) : "<undefined>");
+        const record = (node: any): void => {
+          seen[`${node.type} ${context.sourceCode.getText(node)}`] = {
+            type: text(checker.getTypeAtLocation(node)),
+            services: text(services.getTypeAtLocation(node)),
+          };
+        };
+        return {
+          CallExpression(node: any) {
+            if (node.callee.type !== "Identifier" || node.callee.name !== "probe") {
+              return;
+            }
+            const arg = node.arguments[0];
+            record(arg);
+            if (arg.type === "ChainExpression") {
+              record(arg.expression);
+            }
+          },
+        };
+      },
+    });
+
+    const tester = new RuleTester();
+    tester.run("optional-chain-types", rule as any, {
+      valid: [
+        {
+          code: [
+            "class Target {",
+            "  marker = 1;",
+            "}",
+            "class Inner {",
+            "  plain: Target = new Target();",
+            "  method(): Target {",
+            "    return new Target();",
+            "  }",
+            "}",
+            "class Holder {",
+            "  plain: Target = new Target();",
+            "  inner?: Inner;",
+            "  get?: () => Target;",
+            "  method(): Target {",
+            "    return new Target();",
+            "  }",
+            "}",
+            "function probe(_value: unknown): void {}",
+            "const holder = new Holder();",
+            "probe(holder.plain);",
+            "probe(holder.method());",
+            "probe(holder.inner?.plain);",
+            "probe(holder.get?.());",
+            "probe(holder.inner?.method());",
+            "probe(holder.inner?.method().marker);",
+            'probe(holder.inner?.["plain"]);',
+            "probe(holder.method?.());",
+            "declare const nullOnly: (() => Target) | null;",
+            "probe(nullOnly?.());",
+            "declare const anyResult: (() => any) | undefined;",
+            "probe(anyResult?.());",
+            "declare const asyncResult: (() => Promise<Target>) | undefined;",
+            "async function awaitOptional() {",
+            "  probe(await asyncResult?.());",
+            "}",
+            "declare const deep: any;",
+            "probe(deep?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]?.[0]);",
+          ].join("\n"),
+          settings: {
+            corsaOxlint: {
+              parserOptions: {
+                corsa: {
+                  executable: realCorsaBinary,
+                  mode: "jsonrpc",
+                },
+              },
+            },
+          },
+        },
+      ],
+      invalid: [],
+    });
+
+    const expected: Record<string, string> = {
+      "MemberExpression holder.plain": "Target",
+      "CallExpression holder.method()": "Target",
+      "ChainExpression holder.inner?.plain": "Target | undefined",
+      "MemberExpression holder.inner?.plain": "Target | undefined",
+      "ChainExpression holder.get?.()": "Target | undefined",
+      "CallExpression holder.get?.()": "Target | undefined",
+      "ChainExpression holder.inner?.method()": "Target | undefined",
+      "CallExpression holder.inner?.method()": "Target | undefined",
+      "ChainExpression holder.inner?.method().marker": "number | undefined",
+      "MemberExpression holder.inner?.method().marker": "number | undefined",
+      'ChainExpression holder.inner?.["plain"]': "Target | undefined",
+      'MemberExpression holder.inner?.["plain"]': "Target | undefined",
+      // `?.` on a value that cannot be nullish adds nothing, as in the checker.
+      "ChainExpression holder.method?.()": "Target",
+      "CallExpression holder.method?.()": "Target",
+      // A left side that is nullable through `null` alone still short-circuits
+      // to `undefined`.
+      "ChainExpression nullOnly?.()": "Target | undefined",
+      "CallExpression nullOnly?.()": "Target | undefined",
+      // `any` absorbs the chain's `undefined`.
+      "ChainExpression anyResult?.()": "any",
+      "CallExpression anyResult?.()": "any",
+      "AwaitExpression await asyncResult?.()": "Target | undefined",
+      // Twenty computed links over `any`: each prefix resolves once per lookup.
+      [`ChainExpression deep${"?.[0]".repeat(20)}`]: "any",
+      [`MemberExpression deep${"?.[0]".repeat(20)}`]: "any",
+    };
+    expect(seen).toEqual(
+      Object.fromEntries(
+        Object.entries(expected).map(([key, type]) => [key, { type, services: type }]),
+      ),
+    );
+  });
+
+  /**
    * Issue #441: on a stable TypeScript 7 runtime the construct signature of a
    * class with an explicit constructor came back with `parameterSymbols`
    * undefined, because that runtime's compact declaration handle carries no
