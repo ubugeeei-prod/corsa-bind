@@ -19,7 +19,7 @@
     "eslint": "10.9.1",
     "tsrs": "7.1.0-beta.tsrs2",
     "typescript": "7.0.2",
-    "vite": "8.2.4",
+    "vite": "8.2.6",
     "vite-plus": "^0.3.0",
     "vitest": "4.1.11"
   },
