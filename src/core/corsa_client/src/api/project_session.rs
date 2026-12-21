@@ -17,6 +17,7 @@ pub struct ProjectSession {
     project: ProjectResponse,
     open_project: String,
     preferred_document: Option<DocumentIdentifier>,
+    attached: bool,
 }
 
 impl ProjectSession {
@@ -52,6 +53,32 @@ impl ProjectSession {
             project,
             open_project,
             preferred_document,
+            attached: false,
+        })
+    }
+
+    /// Selects an exact, already loaded project on a TypeScript 7.1 LSP API pipe.
+    ///
+    /// Send edits through LSP, wait for acknowledgement, then call [`Self::refresh`]
+    /// with `None`. Failure to find the config never selects another project.
+    pub async fn from_language_server(
+        client: ApiClient,
+        config: impl Into<String>,
+    ) -> Result<Self> {
+        let open_project = config.into();
+        let snapshot = client.current_language_server_snapshot().await?;
+        let project = snapshot.project(&open_project).cloned().ok_or_else(|| {
+            CorsaError::Protocol(
+                "language server snapshot does not contain the requested project".into(),
+            )
+        })?;
+        Ok(Self {
+            client,
+            snapshot: Arc::new(snapshot),
+            project,
+            open_project,
+            preferred_document: None,
+            attached: true,
         })
     }
 
@@ -67,6 +94,19 @@ impl ProjectSession {
 
     /// Refreshes the snapshot using explicit update parameters.
     pub async fn refresh_with_params(&mut self, params: UpdateSnapshotParams) -> Result<()> {
+        if self.attached {
+            if params.open_project.is_some()
+                || params.file_changes.is_some()
+                || params.overlay_changes.is_some()
+            {
+                return Err(CorsaError::Unsupported(
+                    "send changes through LSP before refreshing an attached project",
+                ));
+            }
+            *self =
+                Self::from_language_server(self.client.clone(), self.open_project.clone()).await?;
+            return Ok(());
+        }
         let open_project = params
             .open_project
             .unwrap_or_else(|| self.open_project.clone());
