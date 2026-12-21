@@ -412,6 +412,44 @@ impl ApiClient {
             .await
     }
 
+    /// Acquires the running TypeScript 7.1 language server's current snapshot.
+    ///
+    /// Call this on its API pipe after the editor has acknowledged document changes.
+    /// Each call owns one reference, even for repeated IDs. It never advances the
+    /// independent snapshot lineage used by [`Self::update_snapshot`].
+    pub async fn current_language_server_snapshot(&self) -> Result<ManagedSnapshot> {
+        self.initialize().await?;
+        if !self.dialect.is_derived_snapshots() {
+            return Err(CorsaError::Unsupported(
+                "current language server snapshots require the derived snapshot API",
+            ));
+        }
+        let mut response: Value = self
+            .request_after_initialize(
+                "getCurrentLanguageServerSnapshot",
+                &serde_json::json!({"changes": {"ensurePrograms": true}}),
+            )
+            .await?;
+        let id = response
+            .get("snapshot")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .ok_or_else(|| CorsaError::Protocol("invalid language server snapshot ID".into()))?;
+        // Own the reference before decoding project metadata, which can fail.
+        let mut snapshot = ManagedSnapshot::new(
+            self.clone(),
+            self.release_queue.clone(),
+            UpdateSnapshotResponse {
+                snapshot: serde_json::from_value(Value::from(id))?,
+                projects: Vec::new(),
+                changes: None,
+            },
+        );
+        snapshot.projects = serde_json::from_value(response["projects"].take())?;
+        snapshot.changes = serde_json::from_value(response["changes"].take())?;
+        Ok(snapshot)
+    }
+
     /// Applies file changes and returns a managed snapshot handle.
     ///
     /// Snapshots are the unit of reuse for project graphs inside Corsa. The

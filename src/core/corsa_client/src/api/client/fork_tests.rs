@@ -30,6 +30,8 @@ struct State {
     snapshots: BTreeMap<u64, Vec<String>>,
     releases: BTreeMap<u64, usize>,
     next: u64,
+    editor: std::collections::VecDeque<Value>,
+    editor_refs: BTreeMap<u64, usize>,
     fail_create: bool,
     empty_create: bool,
 }
@@ -44,6 +46,14 @@ impl State {
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
             "initialize" => json!({"caseSensitivity":1,"currentDirectory":"/workspace"}),
+            "getCurrentLanguageServerSnapshot" => {
+                assert_eq!(params, &json!({"changes":{"ensurePrograms":true}}));
+                let result = self.editor.pop_front().unwrap();
+                if let Some(id) = result["snapshot"].as_u64().filter(|id| *id != 0) {
+                    *self.editor_refs.entry(id).or_default() += 1;
+                }
+                result
+            }
             "createSnapshot" | "updateSnapshot" => {
                 let create = request["method"] == "createSnapshot";
                 if create && std::mem::take(&mut self.fail_create) {
@@ -82,10 +92,14 @@ impl State {
             }
             "release" => {
                 let handle = params["snapshot"].as_u64().unwrap();
-                assert!(
-                    self.snapshots.remove(&handle).is_some(),
-                    "one release per live snapshot"
-                );
+                if let Some(count) = self.editor_refs.get_mut(&handle) {
+                    *count = count.checked_sub(1).expect("unexpected editor release");
+                } else {
+                    assert!(
+                        self.snapshots.remove(&handle).is_some(),
+                        "one release per live snapshot"
+                    );
+                }
                 *self.releases.entry(handle).or_default() += 1;
                 json!(true)
             }
@@ -406,4 +420,53 @@ fn canceling_a_fork_update_before_the_gate_leaves_both_heads_usable() {
         drop((original, fresh, resumed, fork));
     });
     runtime.finish();
+}
+
+#[test]
+fn editor_refresh_keeps_the_exact_config_and_owns_each_acquisition() {
+    let mut runtime = Harness::new();
+    let current = json!({"snapshot":91,"projects":[project("/other"),project(CONFIG)]});
+    runtime.state.lock().unwrap().editor.extend([
+        current.clone(),
+        current,
+        json!({"snapshot":92,"projects":[project("/other")]}),
+        json!({"snapshot":93,"projects":[null]}),
+        json!({"snapshot":0,"projects":[]}),
+        json!({"snapshot":94,"projects":[project(CONFIG)]}),
+    ]);
+    corsa_runtime::block_on(async {
+        let client = &runtime.client;
+        let independent = client.update_snapshot(open()).await.unwrap();
+        let mut session = ProjectSession::from_language_server(client.clone(), CONFIG)
+            .await
+            .unwrap();
+        assert_eq!(session.project().config_file_name, CONFIG);
+        let held = session.snapshot_lease();
+        session.refresh(None).await.unwrap();
+        assert!(matches!(
+            session.refresh_with_params(open()).await,
+            Err(CorsaError::Unsupported(_))
+        ));
+        for _ in 0..3 {
+            assert!(session.refresh(None).await.is_err());
+            assert_eq!(session.snapshot().handle.as_str(), "91");
+        }
+        session.refresh(None).await.unwrap();
+        assert_eq!(session.snapshot().handle.as_str(), "94");
+        client.drain_snapshot_releases().await.unwrap();
+        assert_eq!(runtime.state.lock().unwrap().editor_refs[&91], 1);
+        drop(held);
+        let _next = client.update_snapshot(open()).await.unwrap();
+        assert_eq!(
+            runtime.sent("updateSnapshot")[0]["snapshot"],
+            json!(independent.handle.as_str().parse::<u64>().unwrap())
+        );
+    });
+    runtime.finish();
+    let state = runtime.state.lock().unwrap();
+    assert_eq!(state.releases[&91], 2);
+    assert_eq!(state.releases[&92], 1);
+    assert_eq!(state.releases[&93], 1);
+    assert_eq!(state.releases[&94], 1);
+    assert!(state.editor_refs.values().all(|count| *count == 0));
 }

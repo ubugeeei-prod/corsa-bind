@@ -44,6 +44,10 @@ fn fork_requires_an_initialized_derived_runtime_in_both_transports() {
                 client.fork_snapshot_lineage(),
                 Err(CorsaError::Unsupported(_))
             ));
+            assert!(matches!(
+                client.current_language_server_snapshot().await,
+                Err(CorsaError::Unsupported(_))
+            ));
             client.close().await.unwrap();
         }
     });
