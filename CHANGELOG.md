@@ -25,6 +25,7 @@ published versions.
 
 ### Added
 
+- The Rust client can now read unsaved TypeScript 7.1 edits through `ApiClient::current_language_server_snapshot` and `ProjectSession::from_language_server`. Refreshing the attached project preserves existing snapshot leases ([#572](https://github.com/ubugeeei-prod/corsa-bind/pull/572)).
 - [tsrs](https://github.com/oxc-project/tsrs), the Rust port of the TypeScript 7 checker, is a supported runtime. [`docs/tsrs.md`](./docs/tsrs.md) covers installing it and pointing each binding at it. `corsa-oxlint` discovers it after `typescript` 7 and before `.cache/corsa`, and `parserOptions.corsa.runtime: "typescript" | "tsrs"` states a preference. CI runs the real-runtime regression, typecheck and dialect suites against it (`vp run -w test_tsrs_runtime`).
 - `CorsaCommand::with_process_observer` and `ProcessObserver` keep the stderr and terminal state of spawned Corsa processes. An observed spawn records a `ProcessReceipt` per child: full stderr bytes, exit status, whether the shutdown deadline expired, whether a kill was attempted, and whether the child was reaped. Stderr custody never changes the shutdown result. Unobserved spawns behave as before, and `corsa_lsp` re-exports the types.
 
