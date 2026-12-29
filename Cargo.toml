@@ -28,7 +28,7 @@ log = "0.4"
 memchr = "2"
 phf = { version = "0.14", features = ["macros"] }
 rustc-hash = "2"
-smallvec = { version = "1", features = ["serde"] }
+smallvec = { version = "2", features = ["serde"] }
 unicode-ident = "1"
 
 [profile.release]
